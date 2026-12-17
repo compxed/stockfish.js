@@ -165,9 +165,8 @@ class AffineTransform {
     #endif
 #endif
 #if defined(USE_WASM_AFFINE_KERNELS)
-        // Every block of four outputs holds the weights (0, 1) of each output
-        // followed by the weights (2, 3) of each output.
-        if (WasmKernels)
+        // The layout that SIMD::wasm_add_dpbusd_epi32() reads
+        if (OutputDimensions > 1)
         {
             const IndexType out = i / PaddedInputDimensions;
             return inputIndex / 4 * OutputDimensions * 4 + out / 4 * 16 + inputIndex % 4 / 2 * 8
@@ -191,12 +190,6 @@ class AffineTransform {
         read_little_endian<BiasType>(stream, biases, OutputDimensions);
         for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
             weights[get_weight_index(i)] = read_little_endian<WeightType>(stream);
-
-#if defined(USE_WASM_AFFINE_KERNELS)
-        if (WasmKernels)
-            for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
-                wideWeights[i] = weights[i];
-#endif
 
         return !stream.fail();
     }
@@ -311,30 +304,9 @@ class AffineTransform {
         #endif
     #endif
     #if defined(USE_WASM_AFFINE_KERNELS)
-            // The loops must be unrolled in full, otherwise the accumulators
-            // stay in memory and the multiplies are not matched.
             for (; i < NumChunks; ++i)
-            {
-                const u32 in = load_as<u32>(input + i * sizeof(i32));
-                if (SIMD::WasmHostIsX86)
-                {
-                    const i16*  col0 = &wideWeights[i * OutputDimensions * 4];
-                    const vec_t in01 = SIMD::wasm_wide_inputs(in);
-                    const vec_t in23 = SIMD::wasm_wide_inputs(in >> 16);
-        #pragma clang loop unroll(full)
-                    for (IndexType k = 0; k < NumAccums; ++k)
-                        SIMD::wasm_add_dp_wide(acc[k], in01, in23, &col0[16 * k]);
-                }
-                else
-                {
-                    const i8*   col0 = &weights[i * OutputDimensions * 4];
-                    const vec_t in01 = SIMD::wasm_narrow_inputs(in);
-                    const vec_t in23 = SIMD::wasm_narrow_inputs(in >> 16);
-        #pragma clang loop unroll(full)
-                    for (IndexType k = 0; k < NumAccums; ++k)
-                        SIMD::wasm_add_dp_narrow(acc[k], in01, in23, &col0[16 * k]);
-                }
-            }
+                SIMD::wasm_add_dpbusd_epi32<NumAccums>(acc, load_as<u32>(input + i * sizeof(i32)),
+                                                       &weights[i * OutputDimensions * 4]);
     #else
             for (; i < NumChunks; ++i)
             {
@@ -462,13 +434,6 @@ class AffineTransform {
 
     alignas(CacheLineSize) BiasType biases[OutputDimensions];
     alignas(CacheLineSize) WeightType weights[OutputDimensions * PaddedInputDimensions];
-#if defined(USE_WASM_AFFINE_KERNELS)
-    // Only the path for several outputs uses the kernels
-    static constexpr bool WasmKernels = OutputDimensions > 1;
-    // The same weights widened to 16 bits, for the x86 kernel
-    alignas(CacheLineSize) i16
-      wideWeights[WasmKernels ? OutputDimensions * PaddedInputDimensions : 1];
-#endif
 };
 
 }  // namespace Stockfish::Eval::NNUE::Layers

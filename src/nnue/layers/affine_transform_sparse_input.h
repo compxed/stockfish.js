@@ -78,8 +78,7 @@ class AffineTransformSparseInput {
 
     static constexpr IndexType get_weight_index_scrambled(IndexType i) {
 #if defined(USE_WASM_AFFINE_KERNELS)
-        // Every block of four outputs holds the weights (0, 1) of each output
-        // followed by the weights (2, 3) of each output.
+        // The layout that SIMD::wasm_add_dpbusd_epi32() reads
         const IndexType out = i / PaddedInputDimensions;
         return (i / ChunkSize) % (PaddedInputDimensions / ChunkSize) * OutputDimensions * ChunkSize
              + out / 4 * 16 + i % ChunkSize / 2 * 8 + out % 4 * 2 + i % 2;
@@ -103,11 +102,6 @@ class AffineTransformSparseInput {
         read_little_endian<BiasType>(stream, biases, OutputDimensions);
         for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
             weights[get_weight_index(i)] = read_little_endian<WeightType>(stream);
-
-#if defined(USE_WASM_AFFINE_KERNELS)
-        for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
-            wideWeights[i] = weights[i];
-#endif
 
         return !stream.fail();
     }
@@ -367,27 +361,8 @@ class AffineTransformSparseInput {
             #endif
 
             #if defined(USE_WASM_AFFINE_KERNELS)
-                // The loops must be unrolled in full, otherwise the accumulators
-                // stay in memory and the multiplies are not matched.
-                const u32 in = load_as<u32>(input_addr);
-                if (SIMD::WasmHostIsX86)
-                {
-                    const i16*    wideCol = &wideWeights[(base + i) * OutputDimensions * ChunkSize];
-                    const invec_t in01    = SIMD::wasm_wide_inputs(in);
-                    const invec_t in23    = SIMD::wasm_wide_inputs(in >> 16);
-                #pragma clang loop unroll(full)
-                    for (IndexType l = 0; l < NumAccums; ++l)
-                        SIMD::wasm_add_dp_wide(acc[l], in01, in23, &wideCol[16 * l]);
-                }
-                else
-                {
-                    const i8*     narrowCol = reinterpret_cast<const i8*>(col);
-                    const invec_t in01      = SIMD::wasm_narrow_inputs(in);
-                    const invec_t in23      = SIMD::wasm_narrow_inputs(in >> 16);
-                #pragma clang loop unroll(full)
-                    for (IndexType l = 0; l < NumAccums; ++l)
-                        SIMD::wasm_add_dp_narrow(acc[l], in01, in23, &narrowCol[16 * l]);
-                }
+                SIMD::wasm_add_dpbusd_epi32<NumAccums>(acc, load_as<u32>(input_addr),
+                                                       reinterpret_cast<const i8*>(col));
             #else
                 const invec_t in = vec_load_32(input_addr);
                 for (IndexType l = 0; l < NumAccums; ++l)
@@ -475,10 +450,6 @@ class AffineTransformSparseInput {
 
     alignas(CacheLineSize) BiasType biases[OutputDimensions];
     alignas(CacheLineSize) WeightType weights[OutputDimensions * PaddedInputDimensions];
-#if defined(USE_WASM_AFFINE_KERNELS)
-    // The same weights widened to 16 bits, for the x86 kernel
-    alignas(CacheLineSize) i16 wideWeights[OutputDimensions * PaddedInputDimensions];
-#endif
 };
 
 }  // namespace Stockfish::Eval::NNUE::Layers

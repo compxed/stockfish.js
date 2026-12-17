@@ -46,7 +46,9 @@
 
 #endif
 
-#include <cmath>
+#if defined(__wasm__)
+    #include <cmath>
+#endif
 
 #include "../types.h"
 #include "nnue_common.h"
@@ -392,49 +394,62 @@ inline __m128i vec_convert_8_16(u64 x) {
 }
 
     #if defined(__wasm__) && !defined(__wasm_relaxed_simd__)
-        // Plain WebAssembly SIMD has no multiply-add of 8-bit values, so the emulated
-        // _mm_maddubs_epi16 below costs about ten vector operations for sixteen weights.
-        // The affine layers with several outputs use one of the two kernels below
-        // instead. Both rely on the inputs being at most 127, which keeps the 16-bit
-        // sum of two products in range, so the results stay identical.
+        // Plain WebAssembly SIMD has no multiply-add of 8-bit values, and emscripten
+        // emulates _mm_maddubs_epi16 with about ten vector operations for sixteen
+        // weights. The affine layers with several outputs use the kernels below instead.
         #define USE_WASM_AFFINE_KERNELS
 
-// The cheapest kernel depends on the CPU that runs the module, and WebAssembly
-// cannot ask for it. It does leave the sign of a generated NaN to the host, which
-// sets it on x86 and clears it on ARM. A wrong guess only costs speed.
+// The cheapest kernel depends on the CPU that runs the module, which WebAssembly
+// cannot ask for. It does leave the sign of a generated NaN to the host: x86 sets
+// it and ARM clears it. Both kernels give the same results, so a wrong guess only
+// costs speed.
 inline const bool WasmHostIsX86 = [] {
     volatile float zero = 0.0f;
     return std::signbit(zero / zero);
 }();
 
-// Both kernels add to each 32-bit lane of acc the dot product of four inputs and
-// the four weights of one output. The weights of four outputs are stored as the
-// weights (0, 1) of each output followed by the weights (2, 3) of each output.
+// Adds to each 32-bit lane of the N accumulators the dot product of the four
+// inputs in `in` and the four weights of one output. The weights of four outputs
+// are stored as the weights (0, 1) of each output followed by the weights (2, 3)
+// of each output. The loops must be unrolled in full, otherwise the accumulators
+// stay in memory and the multiplies are not matched.
+template<usize N>
+static void wasm_add_dpbusd_epi32(__m128i* acc, u32 in, const i8* weights) {
+    if (WasmHostIsX86)
+    {
+        // A load that widens eight weights is one instruction and so is the
+        // multiply-add of 16-bit values, which a widening 8-bit multiply is not.
+        const v128_t in01 = wasm_i32x4_splat(i32((in & 0xFF) | ((in & 0xFF00) << 8)));
+        const v128_t in23 = wasm_i32x4_splat(i32(((in >> 16) & 0xFF) | ((in >> 24) << 16)));
 
-// For x86, where a 16-bit multiply reads its operand straight from memory. It
-// uses a copy of the weights widened to 16 bits. in01 and in23 hold the widened
-// inputs (0, 1) and (2, 3) in every 32-bit lane.
-[[maybe_unused]] static __m128i wasm_wide_inputs(u32 in) {
-    return _mm_set1_epi32(i32((in & 0xFF) | ((in & 0xFF00) << 8)));
-}
+        #pragma clang loop unroll(full)
+        for (usize k = 0; k < N; ++k)
+        {
+            const v128_t w01 = wasm_i16x8_load8x8(weights + 16 * k);
+            const v128_t w23 = wasm_i16x8_load8x8(weights + 16 * k + 8);
+            const v128_t sum =
+              wasm_i32x4_add(wasm_i32x4_dot_i16x8(in01, w01), wasm_i32x4_dot_i16x8(in23, w23));
 
-[[maybe_unused]] static void
-wasm_add_dp_wide(__m128i& acc, __m128i in01, __m128i in23, const i16* w) {
-    const v128_t sum = wasm_i16x8_add(wasm_i16x8_mul((v128_t) in01, wasm_v128_load(w)),
-                                      wasm_i16x8_mul((v128_t) in23, wasm_v128_load(w + 8)));
-    acc = (__m128i) wasm_i32x4_add((v128_t) acc, wasm_i32x4_extadd_pairwise_i16x8(sum));
-}
+            acc[k] = wasm_i32x4_add(acc[k], sum);
+        }
+    }
+    else
+    {
+        // A widening 8-bit multiply is one instruction. The inputs are at most
+        // 127, so the 16-bit sum of two products does not overflow.
+        const v128_t in01 = wasm_i16x8_splat(i16(in));
+        const v128_t in23 = wasm_i16x8_splat(i16(in >> 16));
 
-// For ARM, where a widening 8-bit multiply is a single instruction. in01 and in23
-// hold the inputs (0, 1) and (2, 3) in every 16-bit lane.
-[[maybe_unused]] static __m128i wasm_narrow_inputs(u32 in) { return _mm_set1_epi16(i16(in)); }
+        #pragma clang loop unroll(full)
+        for (usize k = 0; k < N; ++k)
+        {
+            const v128_t w   = wasm_v128_load(weights + 16 * k);
+            const v128_t sum = wasm_i16x8_add(wasm_i16x8_extmul_low_i8x16(in01, w),
+                                              wasm_i16x8_extmul_high_i8x16(in23, w));
 
-[[maybe_unused]] static void
-wasm_add_dp_narrow(__m128i& acc, __m128i in01, __m128i in23, const i8* w) {
-    const v128_t weights = wasm_v128_load(w);
-    const v128_t sum     = wasm_i16x8_add(wasm_i16x8_extmul_low_i8x16((v128_t) in01, weights),
-                                          wasm_i16x8_extmul_high_i8x16((v128_t) in23, weights));
-    acc = (__m128i) wasm_i32x4_add((v128_t) acc, wasm_i32x4_extadd_pairwise_i16x8(sum));
+            acc[k] = wasm_i32x4_add(acc[k], wasm_i32x4_extadd_pairwise_i16x8(sum));
+        }
+    }
 }
     #endif
 
